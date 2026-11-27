@@ -19,6 +19,12 @@
 #define SBMR2_BOOT_MODE			GENMASK(25, 24)
 #define BOOT_MODE_INTERNAL		2
 
+/* Shadow registers of the fuses */
+#define OCOTP_SHADOW(bank, word)	\
+	((ulong)OCOTP_BASE_ADDR + 0x400 + ((bank) * 4 + (word)) * 0x10)
+#define OCOTP_SEC_CONFIG		OCOTP_SHADOW(1, 3)
+#define SEC_CONFIG_CLOSED		BIT(25)
+
 /*
  * General control registers of the system PLLs (CCM_ANALOG_SYS_PLLn_GEN_CTRL),
  * which are in reset and bypassed until they are started.
@@ -93,6 +99,11 @@ void rom_init_soc(void)
 				       PLL_LOCK_TIMEOUT_US))
 			log_err("ROM: PLL at 0x%08lx did not lock\n", plls[i]);
 	}
+}
+
+bool rom_hab_closed(void)
+{
+	return readl(OCOTP_SEC_CONFIG) & SEC_CONFIG_CLOSED;
 }
 
 int rom_mmc_devnum(void)
