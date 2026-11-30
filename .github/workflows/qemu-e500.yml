@@ -1,0 +1,172 @@
+# Builds U-Boot for NXP's P102x RDB and T104x RDB boards, one image for each
+# boot source: NOR flash, NAND flash, SPI flash and SD card, as well as the
+# boards' device trees from Linux, which describe the boards to QEMU's
+# ppce500 machine. Tags matching qemu-e500-v* publish both as a GitHub
+# release, e.g. for QEMU's functional tests.
+name: P102x/T104x RDB boot images
+
+on:
+  push:
+    branches:
+      - 'qemu-e500*'
+    tags:
+      - 'qemu-e500-v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LINUX_TAG: v6.12
+
+jobs:
+  build:
+    name: ${{ matrix.config }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - P1020RDB-PC
+          - P1020RDB-PC_NAND
+          - P1020RDB-PC_SPIFLASH
+          - P1020RDB-PC_SDCARD
+          - P1020RDB-PC_36BIT
+          - P1020RDB-PC_36BIT_NAND
+          - P1020RDB-PC_36BIT_SPIFLASH
+          - P1020RDB-PC_36BIT_SDCARD
+          - P1020RDB-PD
+          - P1020RDB-PD_NAND
+          - P1020RDB-PD_SPIFLASH
+          - P1020RDB-PD_SDCARD
+          - T1042D4RDB
+          - T1042D4RDB_NAND
+          - T1042D4RDB_SPIFLASH
+          - T1042D4RDB_SDCARD
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libgnutls28-dev libssl-dev python3-dev \
+            python3-pyelftools python3-setuptools swig uuid-dev \
+            gcc-powerpc-linux-gnu
+
+      - name: Configure
+        run: |
+          make O=build ${{ matrix.config }}_defconfig
+          # U-Boot finds the DIMM's SPD through an I2C bus which needs a
+          # larger early malloc pool
+          scripts/config --file build/.config --set-val SYS_MALLOC_F_LEN 0x800
+          # The P1020's boot ROM reads a boot sector from the beginning of
+          # an SD card or SPI flash, which FSL_PREPBL_ESDHC_BOOT_SECTOR
+          # generates
+          case "${{ matrix.config }}" in
+          P1020RDB-*_SDCARD|P1020RDB-*_SPIFLASH)
+            scripts/config --file build/.config \
+              --enable FSL_PREPBL_ESDHC_BOOT_SECTOR
+            ;;
+          esac
+          make O=build olddefconfig
+
+      - name: Build
+        env:
+          CROSS_COMPILE: powerpc-linux-gnu-
+        run: |
+          # Stamp the build with the commit time rather than the build time
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          make O=build -j$(nproc)
+          # The boot image: with the QorIQ pre-boot loader, with SPL, or
+          # U-Boot alone for NOR flash
+          for image in u-boot-with-spl-pbl.bin u-boot-with-spl.bin u-boot.bin; do
+            test -s build/$image && break
+          done
+          test -s build/$image
+          echo "Boot image: $image"
+          cp build/$image build/${{ matrix.config }}-$image
+          if [ -f build/spl/u-boot-spl ]; then
+            ${CROSS_COMPILE}size build/spl/u-boot-spl
+          fi
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.config }}
+          path: |
+            build/${{ matrix.config }}-u-boot*.bin
+            build/spl/u-boot-spl
+            build/.config
+          if-no-files-found: error
+
+  dtbs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cpp device-tree-compiler
+
+      - name: Build the device trees
+        run: |
+          mkdir work
+          cd work
+          ../.github/scripts/rdb-dtbs.sh ../dtbs
+
+      - name: Upload device trees
+        uses: actions/upload-artifact@v4
+        with:
+          name: dtbs
+          path: dtbs/*.dtb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/qemu-e500-v')
+    needs: [build, dtbs]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Install the compiler to record its version
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-powerpc-linux-gnu
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir release
+          cp artifacts/*/*-u-boot*.bin artifacts/dtbs/*.dtb release/
+          (cd release && sha256sum * > SHA256SUMS)
+          gcc=$(powerpc-linux-gnu-gcc --version | head -n1)
+          cat > notes.md <<EOF
+          U-Boot for NXP's P102x RDB and T104x RDB boards, one image for each
+          boot source, built from
+          ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}
+          with ${gcc}. The configurations without a suffix boot from NOR
+          flash, the others from NAND flash, SPI flash or an SD card, and
+          the 36BIT ones use the 36-bit physical address map.
+
+          SD card images go to sector 0 (P1020, which boots through the boot
+          sector) or sector 8 (T1042, which boots through the pre-boot
+          loader) of the card, e.g. with dd bs=512 seek=8. SPI flash images
+          go to the start of the flash.
+
+          The device trees of the boards are built from Linux ${LINUX_TAG}.
+          Given to QEMU's ppce500 machine with -dtb, they make it emulate the
+          boards, which boot the NOR flash, SD card and SPI flash images.
+          EOF
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md release/*
