@@ -13,6 +13,8 @@
 	compatible = "fsl,p1020-immr", "simple-bus";
 	bus-frequency = <0x0>;
 
+	/include/ "pq3-duart-0.dtsi"
+
 	usb@22000 {
 		compatible = "fsl-usb2-dr";
 		reg = <0x22000 0x1000>;
@@ -91,4 +93,10 @@
 	#size-cells = <2>;
 	device_type = "pci";
 	bus-range = <0x0 0xff>;
+};
+
+/ {
+	chosen {
+		stdout-path = &serial0;
+	};
 };
