@@ -20,7 +20,10 @@
 #include <libata.h>
 #include <fis.h>
 #include <sata.h>
+#include <scsi.h>
 #include <linux/delay.h>
+#include <linux/log2.h>
+#include <asm/unaligned.h>
 #include "fsl_sata.h"
 
 static inline void sdelay(unsigned long sec)
@@ -222,6 +225,7 @@ static int init_sata(struct fsl_ata_priv *priv, int dev)
 	ata_wait_register(&reg->hstatus, HSTATUS_SIGNATURE,
 			  HSTATUS_SIGNATURE, 10000);
 
+	val32 = in_le32(&reg->hstatus);
 	if (val32 & HSTATUS_SIGNATURE) {
 		sig = in_le32(&reg->sig);
 		debug("Signature updated, the sig =%08x\n\r", sig);
@@ -273,8 +277,14 @@ static void fsl_sata_dump_regs(fsl_sata_reg_t __iomem *reg)
 	printf("SYSPR:          %08x\n\r", in_be32(&reg->syspr));
 }
 
+/*
+ * Executes an ATA command, or with @cdb an ATAPI packet command whose
+ * command descriptor block is sent by the controller. Returns 0 on success
+ * or a negative error code.
+ */
 static int fsl_ata_exec_ata_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis,
-				int is_ncq, int tag, u8 *buffer, u32 len)
+				int is_ncq, int tag, u8 *buffer, u32 len,
+				const u8 *cdb)
 {
 	cmd_hdr_entry_t *cmd_hdr;
 	cmd_desc_t *cmd_desc;
@@ -285,12 +295,13 @@ static int fsl_ata_exec_ata_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis
 	u32 val32;
 	u32 ttl;
 	fsl_sata_reg_t __iomem *reg = sata->reg_base;
+	int ret = 0;
 	int i;
 
 	/* Check xfer length */
 	if (len > SATA_HC_MAX_XFER_LEN) {
 		printf("max transfer length is 64MB\n\r");
-		return 0;
+		return -EINVAL;
 	}
 
 	/* Setup the command descriptor */
@@ -326,6 +337,11 @@ static int fsl_ata_exec_ata_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis
 
 	h2d->device = cfis->device;
 	h2d->control = cfis->control;
+
+	/* The controller sends the CDB of an ATAPI command to the device */
+	memset(cmd_desc->acmd, 0, SATA_HC_CMD_DESC_ACMD_SIZE);
+	if (cdb)
+		memcpy(cmd_desc->acmd, cdb, ATAPI_CDB_LEN);
 
 	/* Setup the PRD table */
 	prde = (prd_entry_t *)cmd_desc->prdt;
@@ -374,6 +390,9 @@ static int fsl_ata_exec_ata_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis
 		val32 = CMD_HDR_ATTR_RES | CMD_HDR_ATTR_SNOOP | CMD_HDR_ATTR_FPDMA;
 	}
 
+	if (cdb)
+		val32 |= CMD_HDR_ATTR_ATAPI;
+
 	tag &= CMD_HDR_ATTR_TAG;
 	val32 |= tag;
 
@@ -403,25 +422,34 @@ static int fsl_ata_exec_ata_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis
 			printf("Non-NCQ command time out\n\r");
 		else
 			printf("NCQ command time out\n\r");
+		ret = -ETIMEDOUT;
 	}
 
 	val32 = in_le32(&reg->cer);
 
 	if (val32) {
 		u32 der;
-		fsl_sata_dump_sfis((struct sata_fis_d2h *)cmd_desc->sfis);
-		printf("CE at device\n\r");
-		fsl_sata_dump_regs(reg);
+
+		/*
+		 * ATAPI devices report conditions like a changed medium as
+		 * errors, which the caller deals with
+		 */
+		if (!cdb) {
+			fsl_sata_dump_sfis((struct sata_fis_d2h *)cmd_desc->sfis);
+			printf("CE at device\n\r");
+			fsl_sata_dump_regs(reg);
+		}
 		der = in_le32(&reg->der);
 		out_le32(&reg->cer, val32);
 		out_le32(&reg->der, der);
+		ret = -EIO;
 	}
 
 	/* Clear complete flags */
 	val32 = in_le32(&reg->ccr);
 	out_le32(&reg->ccr, val32);
 
-	return len;
+	return ret;
 }
 
 static int fsl_ata_exec_reset_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis,
@@ -431,7 +459,8 @@ static int fsl_ata_exec_reset_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cf
 }
 
 static int fsl_sata_exec_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis,
-		 enum cmd_type command_type, int tag, u8 *buffer, u32 len)
+		 enum cmd_type command_type, int tag, u8 *buffer, u32 len,
+		 const u8 *cdb)
 {
 	int rc;
 
@@ -442,15 +471,17 @@ static int fsl_sata_exec_cmd(struct fsl_sata *sata, struct sata_fis_h2d *cfis,
 
 	switch (command_type) {
 	case CMD_ATA:
-		rc = fsl_ata_exec_ata_cmd(sata, cfis, 0, tag, buffer, len);
+		rc = fsl_ata_exec_ata_cmd(sata, cfis, 0, tag, buffer, len, NULL);
 		return rc;
 	case CMD_RESET:
 		rc = fsl_ata_exec_reset_cmd(sata, cfis, tag, buffer, len);
 		return rc;
 	case CMD_NCQ:
-		rc = fsl_ata_exec_ata_cmd(sata, cfis, 1, tag, buffer, len);
+		rc = fsl_ata_exec_ata_cmd(sata, cfis, 1, tag, buffer, len, NULL);
 		return rc;
 	case CMD_ATAPI:
+		rc = fsl_ata_exec_ata_cmd(sata, cfis, 0, tag, buffer, len, cdb);
+		return rc;
 	case CMD_VENDOR_BIST:
 	case CMD_BIST:
 		printf("not support now\n\r");
@@ -495,7 +526,7 @@ static void fsl_sata_set_features(fsl_sata_t *sata)
 	if (udma_cap == ATA_UDMA3)
 		cfis->sector_count = XFER_UDMA_3;
 
-	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, NULL, 0);
+	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, NULL, 0, NULL);
 }
 
 static u32 fsl_sata_rw_cmd(fsl_sata_t *sata, u32 start, u32 blkcnt, u8 *buffer,
@@ -519,7 +550,8 @@ static u32 fsl_sata_rw_cmd(fsl_sata_t *sata, u32 start, u32 blkcnt, u8 *buffer,
 	cfis->lba_low = block & 0xff;
 	cfis->sector_count = (u8)(blkcnt & 0xff);
 
-	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, buffer, ATA_SECT_SIZE * blkcnt);
+	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, buffer,
+			  ATA_SECT_SIZE * blkcnt, NULL);
 	return blkcnt;
 }
 
@@ -533,7 +565,7 @@ static void fsl_sata_flush_cache(fsl_sata_t *sata)
 	cfis->pm_port_c = 0x80; /* is command */
 	cfis->command = ATA_CMD_FLUSH;
 
-	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, NULL, 0);
+	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, NULL, 0, NULL);
 }
 
 static u32 fsl_sata_rw_cmd_ext(fsl_sata_t *sata, u32 start, u32 blkcnt,
@@ -562,7 +594,8 @@ static u32 fsl_sata_rw_cmd_ext(fsl_sata_t *sata, u32 start, u32 blkcnt,
 	cfis->sector_count_exp = (blkcnt >> 8) & 0xff;
 	cfis->sector_count = blkcnt & 0xff;
 
-	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, buffer, ATA_SECT_SIZE * blkcnt);
+	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, buffer,
+			  ATA_SECT_SIZE * blkcnt, NULL);
 	return blkcnt;
 }
 
@@ -605,7 +638,8 @@ static u32 fsl_sata_rw_ncq_cmd(fsl_sata_t *sata, u32 start, u32 blkcnt,
 		ncq_channel = sata->queue_depth - 1;
 
 	/* Use the latest queue */
-	fsl_sata_exec_cmd(sata, cfis, CMD_NCQ, ncq_channel, buffer, ATA_SECT_SIZE * blkcnt);
+	fsl_sata_exec_cmd(sata, cfis, CMD_NCQ, ncq_channel, buffer,
+			  ATA_SECT_SIZE * blkcnt, NULL);
 	return blkcnt;
 }
 
@@ -619,7 +653,7 @@ static void fsl_sata_flush_cache_ext(fsl_sata_t *sata)
 	cfis->pm_port_c = 0x80; /* is command */
 	cfis->command = ATA_CMD_FLUSH_EXT;
 
-	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, NULL, 0);
+	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, NULL, 0, NULL);
 }
 
 static void fsl_sata_init_wcache(fsl_sata_t *sata, u16 *id)
@@ -700,6 +734,98 @@ static u32 ata_low_level_rw_lba28(fsl_sata_t *sata, u32 blknr, u32 blkcnt,
 	return blkcnt;
 }
 
+/* Executes an ATAPI command, reading @len bytes into @buffer by DMA */
+static int fsl_sata_atapi_cmd(fsl_sata_t *sata, const u8 *cdb, void *buffer,
+			      u32 len)
+{
+	struct sata_fis_h2d h2d, *cfis = &h2d;
+
+	memset(cfis, 0, sizeof(struct sata_fis_h2d));
+
+	cfis->fis_type = SATA_FIS_TYPE_REGISTER_H2D;
+	cfis->pm_port_c = 0x80; /* is command */
+	cfis->command = ATA_CMD_PACKET;
+	if (len)
+		cfis->features = ATAPI_PKT_DMA;
+	/* Byte count limit, which only matters for PIO transfers */
+	cfis->lba_mid = 0xfe;
+	cfis->lba_high = 0xff;
+
+	return fsl_sata_exec_cmd(sata, cfis, CMD_ATAPI, 0, buffer, len, cdb);
+}
+
+/* Determines the capacity and block size of the medium in an ATAPI drive */
+static int fsl_sata_atapi_capacity(fsl_sata_t *sata, struct blk_desc *desc)
+{
+	u8 cdb[ATAPI_CDB_LEN];
+	u32 capacity[2];
+	int ret;
+	int i;
+
+	/*
+	 * After a reset or a medium change, the drive reports a unit
+	 * attention condition once, and it needs some time to spin up
+	 */
+	for (i = 0; i < 20; i++) {
+		memset(cdb, 0, sizeof(cdb));
+		cdb[0] = SCSI_TST_U_RDY;
+		ret = fsl_sata_atapi_cmd(sata, cdb, NULL, 0);
+		if (!ret)
+			break;
+		mdelay(100);
+	}
+	if (ret)
+		return ret;
+
+	memset(cdb, 0, sizeof(cdb));
+	cdb[0] = SCSI_RD_CAPAC;
+	ret = fsl_sata_atapi_cmd(sata, cdb, capacity, sizeof(capacity));
+	if (ret)
+		return ret;
+
+	desc->lba = be32_to_cpu(capacity[0]) + 1;
+	desc->blksz = be32_to_cpu(capacity[1]);
+	desc->log2blksz = ilog2(desc->blksz);
+
+	return 0;
+}
+
+static ulong fsl_sata_atapi_read(fsl_sata_t *sata, struct blk_desc *desc,
+				 lbaint_t blknr, lbaint_t blkcnt, u8 *buffer)
+{
+	u32 max_blks = min(SATA_HC_MAX_XFER_LEN / desc->blksz, 0xffffUL);
+	lbaint_t left = blkcnt;
+	u8 cdb[ATAPI_CDB_LEN];
+	u32 blks;
+	int ret;
+	int i;
+
+	while (left) {
+		blks = min(left, (lbaint_t)max_blks);
+
+		memset(cdb, 0, sizeof(cdb));
+		cdb[0] = SCSI_READ10;
+		put_unaligned_be32(blknr, &cdb[2]);
+		put_unaligned_be16(blks, &cdb[7]);
+
+		/* Retry once after a unit attention condition */
+		for (i = 0; i < 2; i++) {
+			ret = fsl_sata_atapi_cmd(sata, cdb, buffer,
+						 blks * desc->blksz);
+			if (!ret)
+				break;
+		}
+		if (ret)
+			break;
+
+		blknr += blks;
+		left -= blks;
+		buffer += blks * desc->blksz;
+	}
+
+	return blkcnt - left;
+}
+
 /*
  * SATA interface between low level driver and command layer
  */
@@ -709,6 +835,10 @@ static ulong sata_read(struct udevice *dev, lbaint_t blknr, lbaint_t blkcnt,
 	struct fsl_ata_priv *priv = dev_get_plat(dev);
 	fsl_sata_t *sata = priv->fsl_sata;
 	u32 rc;
+
+	if (sata->ata_device_type == ATA_DEV_ATAPI)
+		return fsl_sata_atapi_read(sata, dev_get_uclass_plat(dev),
+					   blknr, blkcnt, buffer);
 
 	if (sata->lba48)
 		rc = ata_low_level_rw_lba48(sata, blknr, blkcnt, buffer,
@@ -726,6 +856,10 @@ static ulong sata_write(struct udevice *dev, lbaint_t blknr, lbaint_t blkcnt,
 	fsl_sata_t *sata = priv->fsl_sata;
 	u32 rc;
 
+	/* CD and DVD drives are read-only */
+	if (sata->ata_device_type == ATA_DEV_ATAPI)
+		return 0;
+
 	if (sata->lba48) {
 		rc = ata_low_level_rw_lba48(sata, blknr, blkcnt, buffer,
 					    WRITE_CMD);
@@ -740,7 +874,7 @@ static ulong sata_write(struct udevice *dev, lbaint_t blknr, lbaint_t blkcnt,
 	return rc;
 }
 
-static void fsl_sata_identify(fsl_sata_t *sata, u16 *id)
+static void fsl_sata_identify(fsl_sata_t *sata, u16 *id, u8 command)
 {
 	struct sata_fis_h2d h2d, *cfis = &h2d;
 
@@ -748,9 +882,10 @@ static void fsl_sata_identify(fsl_sata_t *sata, u16 *id)
 
 	cfis->fis_type = SATA_FIS_TYPE_REGISTER_H2D;
 	cfis->pm_port_c = 0x80; /* is command */
-	cfis->command = ATA_CMD_ID_ATA;
+	cfis->command = command;
 
-	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, (u8 *)id, ATA_ID_WORDS * 2);
+	fsl_sata_exec_cmd(sata, cfis, CMD_ATA, 0, (u8 *)id, ATA_ID_WORDS * 2,
+			  NULL);
 	ata_swap_buf_le16(id, ATA_ID_WORDS);
 }
 
@@ -763,6 +898,7 @@ static int scan_sata(struct udevice *dev)
 	unsigned char serial[ATA_ID_SERNO_LEN + 1];
 	unsigned char firmware[ATA_ID_FW_REV_LEN + 1];
 	unsigned char product[ATA_ID_PROD_LEN + 1];
+	bool is_atapi;
 	u16 *id;
 	u64 n_sectors;
 
@@ -777,7 +913,8 @@ static int scan_sata(struct udevice *dev)
 	}
 
 	/* Identify device to get information */
-	fsl_sata_identify(sata, id);
+	is_atapi = sata->ata_device_type == ATA_DEV_ATAPI;
+	fsl_sata_identify(sata, id, is_atapi ? ATA_CMD_ID_ATAPI : ATA_CMD_ID_ATA);
 
 	/* Serial number */
 	ata_id_c_string(id, serial, ATA_ID_SERNO, sizeof(serial));
@@ -787,6 +924,19 @@ static int scan_sata(struct udevice *dev)
 
 	/* Product model */
 	ata_id_c_string(id, product, ATA_ID_PROD, sizeof(product));
+
+	if (is_atapi) {
+		memcpy(desc->product, serial, sizeof(serial));
+		memcpy(desc->revision, firmware, sizeof(firmware));
+		memcpy(desc->vendor, product, sizeof(product));
+		desc->type = DEV_TYPE_CDROM;
+		desc->removable = 1;
+		/* A drive without a medium is still usable once one is inserted */
+		if (fsl_sata_atapi_capacity(sata, desc))
+			debug("%s no medium\n", sata->name);
+		free(id);
+		return 0;
+	}
 
 	/* Totoal sectors */
 	n_sectors = ata_id_n_sectors(id);
