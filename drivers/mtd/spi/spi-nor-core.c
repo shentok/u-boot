@@ -4632,9 +4632,10 @@ int spi_nor_scan(struct spi_nor *nor)
 		return ret;
 
 	if (!mtd->name) {
+		/* Without driver model, there is no device to number it */
 		sprintf(nor->mtd_name, "%s%d",
 			MTD_DEV_TYPE(MTD_DEV_TYPE_NOR),
-			cfi_mtd_nb + dev_seq(nor->dev));
+			cfi_mtd_nb + (nor->dev ? dev_seq(nor->dev) : 0));
 		mtd->name = nor->mtd_name;
 	}
 	mtd->dev = nor->dev;
