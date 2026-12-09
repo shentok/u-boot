@@ -67,10 +67,15 @@ void fsl_spi_boot(void)
 	offset = *(u32 *)(buf + ESPI_BOOT_IMAGE_ADDR);
 	/* Skip spl code */
 	offset += CFG_SYS_SPI_FLASH_U_BOOT_OFFS;
+#ifdef CONFIG_FSL_PREPBL_ESDHC_BOOT_SECTOR
+	/* The boot sector only covers SPL, which the BootROM loads */
+	code_len = CFG_SYS_SPI_FLASH_U_BOOT_SIZE;
+#else
 	/* Get the code size from offset 0x48 */
 	code_len = *(u32 *)(buf + ESPI_BOOT_IMAGE_SIZE);
 	/* Skip spl code */
 	code_len = code_len - CONFIG_SPL_MAX_SIZE;
+#endif
 #endif
 	/* copy code to DDR */
 	printf("Loading second stage boot loader ");

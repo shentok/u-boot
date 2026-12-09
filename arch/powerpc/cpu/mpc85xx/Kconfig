@@ -28,19 +28,22 @@ config CMD_ERRATA
 config FSL_PREPBL_ESDHC_BOOT_SECTOR
 	bool "Generate QorIQ pre-PBL eSDHC boot sector"
 	depends on MPC85xx
-	depends on SDCARD
+	depends on SDCARD || SPIFLASH
 	help
 	  With this option final image would have prepended QorIQ pre-PBL eSDHC
-	  boot sector suitable for SD card images. This boot sector instruct
-	  BootROM to configure L2 SRAM and eSDHC then load image from SD card
-	  into L2 SRAM and finally jump to image entry point.
+	  boot sector suitable for SD card and SPI flash images. This boot
+	  sector instruct BootROM to configure L2 SRAM (and eSDHC) then load
+	  image from SD card or SPI flash into L2 SRAM and finally jump to
+	  image entry point. The BootROM expects the same boot sector on SD
+	  cards and SPI flashes. SPI flash images must be installed at the
+	  beginning of the flash.
 
 	  This is alternative to Freescale boot_format tool, but works only for
-	  SD card images and only for L2 SRAM booting. U-Boot images generated
-	  with this option should not passed to boot_format tool.
+	  L2 SRAM booting. U-Boot images generated with this option should not
+	  passed to boot_format tool.
 
-	  For other configuration like booting from eSPI or configuring SDRAM
-	  please use Freescale boot_format tool without this option. See file
+	  For other configuration like configuring SDRAM please use Freescale
+	  boot_format tool without this option. See file
 	  doc/README.mpc85xx-sd-spi-boot
 
 config FSL_PREPBL_ESDHC_BOOT_SECTOR_START
