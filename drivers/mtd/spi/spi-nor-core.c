@@ -1010,6 +1010,15 @@ static int read_bar(struct spi_nor *nor, const struct flash_info *info)
 	if (mtd->size <= SZ_16M)
 		return 0;
 
+	/*
+	 * Bank addressing uses 3-byte addresses, but an earlier boot stage
+	 * may have left the flash in 4-byte address mode, as SPL does, which
+	 * doesn't support bank addressing.
+	 */
+	ret = set_4byte(nor, info, 0);
+	if (ret)
+		return ret;
+
 	switch (JEDEC_MFR(info)) {
 	case SNOR_MFR_SPANSION:
 		nor->bank_read_cmd = SPINOR_OP_BRRD;
