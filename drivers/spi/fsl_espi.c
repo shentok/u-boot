@@ -276,7 +276,8 @@ int espi_xfer(struct fsl_spi_slave *fsl,  uint cs, unsigned int bitlen,
 		}
 		if (data_in) {
 			memcpy(data_in, buffer + 2 * cmd_len, tran_len);
-			if (*buffer == 0x0b) {
+			/* Read (Fast) Data continues behind the chunk */
+			if (*buffer == 0x03 || *buffer == 0x0b) {
 				data_in += tran_len;
 				data_len -= tran_len;
 				*(int *)buffer += tran_len;
